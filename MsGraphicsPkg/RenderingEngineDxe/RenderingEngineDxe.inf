@@ -37,6 +37,7 @@
   DevicePathLib
   MemoryAllocationLib
   DxeServicesTableLib
+  UefiRuntimeServicesTableLib
 
 [Protocols]
   gEfiDevicePathProtocolGuid          # CONSUMES, PRODUCES
@@ -46,6 +47,7 @@
 
 [Guids]
   gEfiEventBeforeExitBootServicesGuid
+  gEfiGlobalVariableGuid              # CONSUMES, PRODUCES ## Variable:L"ConOut" Variable:L"ErrOut"
 
 [Depex]
   TRUE

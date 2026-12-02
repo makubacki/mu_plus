@@ -1472,7 +1472,8 @@ InitializeRenderingEngine (
     return EFI_NOT_READY;
   }
 
-  // The child's device path extends the parent's so console selection by device path still matches.
+  // The child's device path extends the parent's. Since console selection matches whole instances,
+  // PublishChildConsolePath() adds this path to ConOut/ErrOut.
   //
   Status = gBS->HandleProtocol (mParentHandle, &gEfiDevicePathProtocolGuid, (VOID **)&ParentDevicePath);
   if (EFI_ERROR (Status)) {
@@ -1720,6 +1721,121 @@ StopRenderingEngine (
 }
 
 /**
+    Checks whether a device path has an instance that exactly matches the given device path.
+
+    @param[in] Multi   Device path variable contents, validated by the caller.
+    @param[in] Single  Single-instance device path to look for.
+
+    @retval TRUE   An instance of Multi is identical to Single.
+    @retval FALSE  No instance matches.
+
+**/
+static
+BOOLEAN
+ContainsDevicePathInstance (
+  IN EFI_DEVICE_PATH_PROTOCOL  *Multi,
+  IN EFI_DEVICE_PATH_PROTOCOL  *Single
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *Walk;
+  EFI_DEVICE_PATH_PROTOCOL  *Instance;
+  UINTN                     InstanceSize;
+  UINTN                     SingleSize;
+  BOOLEAN                   Match;
+
+  SingleSize = GetDevicePathSize (Single);
+  Walk       = Multi;
+
+  while (Walk != NULL) {
+    Instance = GetNextDevicePathInstance (&Walk, &InstanceSize);
+    if (Instance == NULL) {
+      break;
+    }
+
+    Match = (InstanceSize == SingleSize) && (CompareMem (Instance, Single, SingleSize) == 0);
+    FreePool (Instance);
+
+    if (Match) {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+/**
+    Adds the child handle's device path to ConOut and ErrOut when they select the parent GOP.
+
+    ConPlatform only marks a Simple Text Out handle as a console device when its device path is identical to an
+    instance in ConOut/ErrOut, and ConSplitter only aggregates marked handles. Since GraphicsConsole publishes
+    Simple Text Out on the child handle, without this the child would not be added to the console.
+
+    Failures are not fatal since SRE itself works without the console variables.
+
+**/
+static
+VOID
+PublishChildConsolePath (
+  VOID
+  )
+{
+  STATIC CHAR16 *ConsoleVariables[] = { L"ConOut", L"ErrOut" };
+
+  EFI_STATUS                Status;
+  EFI_DEVICE_PATH_PROTOCOL  *ParentDevicePath;
+  EFI_DEVICE_PATH_PROTOCOL  *Current;
+  EFI_DEVICE_PATH_PROTOCOL  *Updated;
+  UINTN                     Index;
+  UINTN                     Size;
+  UINT32                    Attributes;
+
+  Status = gBS->HandleProtocol (mParentHandle, &gEfiDevicePathProtocolGuid, (VOID **)&ParentDevicePath);
+  if (EFI_ERROR (Status) || (mSRE.ChildDevicePath == NULL)) {
+    return;
+  }
+
+  for (Index = 0; Index < ARRAY_SIZE (ConsoleVariables); Index++) {
+    Size   = 0;
+    Status = gRT->GetVariable (ConsoleVariables[Index], &gEfiGlobalVariableGuid, NULL, &Size, NULL);
+    if (Status != EFI_BUFFER_TOO_SMALL) {
+      continue;
+    }
+
+    Current = AllocatePool (Size);
+    if (Current == NULL) {
+      continue;
+    }
+
+    Status = gRT->GetVariable (ConsoleVariables[Index], &gEfiGlobalVariableGuid, &Attributes, &Size, Current);
+    if (EFI_ERROR (Status) ||
+        !IsDevicePathValid (Current, Size) ||
+        !ContainsDevicePathInstance (Current, ParentDevicePath) ||
+        ContainsDevicePathInstance (Current, mSRE.ChildDevicePath))
+    {
+      FreePool (Current);
+      continue;
+    }
+
+    Updated = AppendDevicePathInstance (Current, mSRE.ChildDevicePath);
+    FreePool (Current);
+    if (Updated == NULL) {
+      continue;
+    }
+
+    Status = gRT->SetVariable (
+                    ConsoleVariables[Index],
+                    &gEfiGlobalVariableGuid,
+                    Attributes,
+                    GetDevicePathSize (Updated),
+                    Updated
+                    );
+    FreePool (Updated);
+
+    DEBUG ((DEBUG_INFO, "INFO [SRE]: Added the child device path to %s (%r).\r\n", ConsoleVariables[Index], Status));
+  }
+}
+
+/**
     Checks whether the specified controller has a GOP that the Rendering Engine can sit above.
 
     @param[in] This                 Pointer to the instance of this driver.
@@ -1845,6 +1961,8 @@ SREDriverStart (
     ReleaseRenderingEngine (This);
     goto Exit;
   }
+
+  PublishChildConsolePath ();
 
   // Let the GOP consumers attach to the child handle.
   //
